@@ -1,6 +1,6 @@
 {
   "name": "Medical Alternative Finder",
   "description": "Professional generic medicine finder and price comparison tool for the Pakistani market, focused on quality alternatives and cost savings.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": []
 }

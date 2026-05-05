@@ -3,27 +3,115 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState } from 'react';
-import { Search, Pill, AlertCircle, Loader2, ShieldCheck, ChevronRight, Scale, HeartPulse, HardDrive } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { Search, Pill, AlertCircle, Loader2, ShieldCheck, ChevronRight, Scale, HeartPulse, HardDrive, Mic, MicOff, History as HistoryIcon, X, LayoutGrid, List as ListIcon, ArrowUpDown, Star } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { findAlternatives, MedicineInfo } from './services/geminiService';
+import { findAlternatives, MedicineInfo, getSuggestions, checkSpelling, SpellCheckResult } from './services/geminiService';
 
 export default function App() {
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState(0);
   const [result, setResult] = useState<MedicineInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<'home' | 'about' | 'privacy' | 'disclaimer'>('home');
+  
+  // New States
+  const [history, setHistory] = useState<string[]>(() => {
+    const saved = localStorage.getItem('med_search_history');
+    return saved ? JSON.parse(saved) : [];
+  });
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [lastSearched, setLastSearched] = useState('');
+  const [spellCheck, setSpellCheck] = useState<SpellCheckResult | null>(null);
+  const [isListening, setIsListening] = useState(false);
+  const [sortBy, setSortBy] = useState<'reputation' | 'price' | 'savings'>('reputation');
+  
+  const searchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
 
-  const handleSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!query.trim()) return;
+  // Click outside listener
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setShowSuggestions(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Autocomplete logic
+  useEffect(() => {
+    if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
+
+    if (query.length >= 2 && query !== lastSearched && !loading) {
+      searchTimeoutRef.current = setTimeout(async () => {
+        try {
+          const list = await getSuggestions(query);
+          if (list && list.length > 0) {
+            setSuggestions(list);
+            setShowSuggestions(true);
+          } else {
+            setShowSuggestions(false);
+          }
+        } catch (e) {
+          setShowSuggestions(false);
+        }
+      }, 500); // Higher debounce to save quota
+    } else {
+      setShowSuggestions(false);
+    }
+  }, [query, lastSearched, loading]);
+
+  // Loading Bar Simulation
+  useEffect(() => {
+    let interval: NodeJS.Timeout;
+    if (loading) {
+      setProgress(0);
+      interval = setInterval(() => {
+        setProgress(prev => {
+          if (prev >= 90) return prev;
+          return prev + Math.random() * 10;
+        });
+      }, 400);
+    } else {
+      setProgress(100);
+      setTimeout(() => setProgress(0), 500);
+    }
+    return () => clearInterval(interval);
+  }, [loading]);
+
+  const handleSearch = async (targetQuery?: string) => {
+    const searchTerm = targetQuery || query;
+    if (!searchTerm.trim()) return;
 
     setLoading(true);
     setError(null);
+    setResult(null);
+    setSpellCheck(null);
+    setShowSuggestions(false);
+    setSuggestions([]);
+    setLastSearched(searchTerm);
     setView('home');
+
+    // Update history
+    const newHistory = [searchTerm, ...history.filter(h => h !== searchTerm)].slice(0, 5);
+    setHistory(newHistory);
+    localStorage.setItem('med_search_history', JSON.stringify(newHistory));
+
     try {
-      const data = await findAlternatives(query);
+      // Parallelize calls for 2x faster performance
+      const [spell, data] = await Promise.all([
+        checkSpelling(searchTerm),
+        findAlternatives(searchTerm)
+      ]);
+
+      if (!spell.isCorrect && spell.suggestions && spell.suggestions.length > 0) {
+        setSpellCheck(spell);
+      }
+
       setResult(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'An unexpected error occurred');
@@ -32,6 +120,51 @@ export default function App() {
       setLoading(false);
     }
   };
+
+  const startVoiceSearch = () => {
+    if (!('webkitSpeechRecognition' in window)) {
+      alert('Voice search is not supported in this browser.');
+      return;
+    }
+
+    // @ts-ignore
+    const recognition = new window.webkitSpeechRecognition();
+    recognition.lang = 'en-US';
+    recognition.start();
+    setIsListening(true);
+
+    recognition.onresult = (event: any) => {
+      const transcript = event.results[0][0].transcript;
+      setQuery(transcript);
+      setIsListening(false);
+      handleSearch(transcript);
+    };
+
+    recognition.onerror = () => {
+      setIsListening(false);
+    };
+
+    recognition.onend = () => {
+      setIsListening(false);
+    };
+  };
+
+  const sortedAlternatives = [...(result?.alternatives || [])].sort((a, b) => {
+    if (sortBy === 'reputation') {
+      return b.reputationScore - a.reputationScore;
+    }
+    if (sortBy === 'price') {
+      const priceA = parseFloat(a.totalPrice.replace(/[^\d.]/g, '')) || 0;
+      const priceB = parseFloat(b.totalPrice.replace(/[^\d.]/g, '')) || 0;
+      return priceA - priceB;
+    }
+    if (sortBy === 'savings') {
+      const saveA = parseFloat(a.savingsPercentage.replace(/[^\d.]/g, '')) || 0;
+      const saveB = parseFloat(b.savingsPercentage.replace(/[^\d.]/g, '')) || 0;
+      return saveB - saveA;
+    }
+    return 0;
+  });
 
   const renderContent = () => {
     if (view === 'about') {
@@ -97,6 +230,18 @@ export default function App() {
 
     return (
       <>
+        {/* Loading Progress Bar */}
+        <AnimatePresence>
+          {loading && (
+            <motion.div 
+              initial={{ width: 0, opacity: 0 }}
+              animate={{ width: `${progress}%`, opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed top-14 left-0 h-1 bg-blue-600 z-[60] shadow-[0_0_10px_rgba(37,99,235,0.5)] transition-all ease-out"
+            />
+          )}
+        </AnimatePresence>
+
         {/* SEO Optimized Hero Section */}
         <div className="text-center mb-8">
           <motion.h1 
@@ -116,35 +261,142 @@ export default function App() {
           </motion.p>
         </div>
 
-        {/* Improved Sleeker Search Bar */}
+        {/* Improved Sleeker Search Bar with Microphone & Autocomplete */}
         <motion.div 
+          ref={containerRef}
           initial={{ opacity: 0, scale: 0.98 }}
           animate={{ opacity: 1, scale: 1 }}
           transition={{ delay: 0.2 }}
-          className="max-w-xl mx-auto mb-10"
+          className="max-w-xl mx-auto mb-6 relative z-40"
         >
-          <form onSubmit={handleSearch} className="relative group">
+          <form 
+            onSubmit={(e) => { e.preventDefault(); handleSearch(); }} 
+            className="relative group"
+          >
             <div className="absolute inset-0 bg-blue-600/5 rounded-2xl blur-xl group-focus-within:bg-blue-600/10 transition-all"></div>
-            <div className="relative flex items-center bg-white border border-slate-200 rounded-2xl shadow-lg shadow-slate-200/40 p-1.5 focus-within:border-blue-500 transition-all overflow-hidden">
+            <div className="relative flex items-center bg-white border border-slate-200 rounded-2xl shadow-lg shadow-slate-200/40 p-1.5 focus-within:border-blue-500 transition-all">
               <div className="pl-4 text-slate-400">
                 <Search size={20} />
               </div>
               <input
                 type="text"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search medication (e.g. Lipitor)..."
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setSpellCheck(null);
+                }}
+                onFocus={() => query.length >= 2 && setShowSuggestions(true)}
+                placeholder="Search drug name (e.g. Panadol)..."
                 className="w-full h-12 px-4 bg-transparent outline-none text-slate-800 font-medium placeholder:text-slate-400"
               />
+              
+              {/* Voice Button */}
+              <button
+                type="button"
+                onClick={startVoiceSearch}
+                className={`p-3 rounded-xl transition-all ${isListening ? 'bg-red-50 text-red-500 animate-pulse' : 'text-slate-400 hover:bg-slate-50 hover:text-blue-600'}`}
+                title="Voice Search"
+              >
+                {isListening ? <MicOff size={20} /> : <Mic size={20} />}
+              </button>
+
               <button 
                 type="submit"
                 disabled={loading}
-                className="bg-slate-900 text-white px-6 h-12 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-blue-600 transition-all disabled:opacity-50 shrink-0"
+                className="bg-slate-900 text-white px-6 h-12 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-blue-600 transition-all disabled:opacity-50 shrink-0 ml-1"
               >
-                {loading ? <Loader2 size={16} className="animate-spin" /> : 'Find Formulas'}
+                {loading ? <Loader2 size={16} className="animate-spin" /> : 'Search'}
               </button>
             </div>
+
+            {/* Autocomplete Dropdown */}
+            <AnimatePresence>
+              {showSuggestions && suggestions.length > 0 && (
+                <motion.div
+                  initial={{ opacity: 0, y: -10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -10 }}
+                  className="absolute top-full left-0 right-0 mt-2 bg-white border border-slate-100 rounded-2xl shadow-2xl overflow-hidden shadow-slate-900/10 z-50 py-2"
+                >
+                  {suggestions.map((s, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => {
+                        setQuery(s);
+                        handleSearch(s);
+                      }}
+                      className="w-full px-6 py-3 text-left hover:bg-blue-50 transition-colors flex items-center gap-3 text-sm font-medium text-slate-700"
+                    >
+                      <Search size={14} className="text-slate-300" />
+                      {s}
+                    </button>
+                  ))}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </form>
+
+          {/* Spellcheck / Did you mean */}
+          <AnimatePresence>
+            {spellCheck && (
+              <motion.div
+                initial={{ opacity: 0, h: 0 }}
+                animate={{ opacity: 1, h: 'auto' }}
+                className="mt-3 px-4 flex items-center gap-2 text-xs font-bold text-slate-500"
+              >
+                <span>Did you mean:</span>
+                {spellCheck.suggestions?.map((s, i) => (
+                  <button
+                    key={i}
+                    onClick={() => {
+                      setQuery(s);
+                      handleSearch(s);
+                    }}
+                    className="text-blue-600 hover:underline px-2 py-1 bg-blue-50 rounded-lg"
+                  >
+                    {s}
+                  </button>
+                ))}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* Search History */}
+          {!loading && history.length > 0 && query === '' && (
+            <motion.div 
+              initial={{ opacity: 0 }} 
+              animate={{ opacity: 1 }} 
+              className="mt-6 flex flex-wrap gap-2 justify-center"
+            >
+              <div className="w-full text-center text-[10px] font-black text-slate-300 uppercase tracking-[0.2em] mb-2 flex items-center justify-center gap-2">
+                <HistoryIcon size={12} />
+                Recent Searches
+              </div>
+              {history.map((h, i) => (
+                <button
+                  key={i}
+                  onClick={() => {
+                    setQuery(h);
+                    handleSearch(h);
+                  }}
+                  className="bg-slate-50 text-slate-500 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-100 hover:bg-blue-50 hover:text-blue-600 hover:border-blue-100 transition-all flex items-center gap-1.5"
+                >
+                  {h}
+                </button>
+              ))}
+              <button 
+                onClick={() => {
+                  setHistory([]);
+                  localStorage.removeItem('med_search_history');
+                }}
+                className="text-slate-300 hover:text-red-400 p-1"
+                title="Clear History"
+              >
+                <X size={14} />
+              </button>
+            </motion.div>
+          )}
         </motion.div>
 
         {/* Results Area */}
@@ -153,10 +405,23 @@ export default function App() {
             <motion.div 
               key="loading"
               initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-              className="flex flex-col items-center py-12"
+              className="flex flex-col items-center py-20"
             >
-              <div className="w-10 h-10 border-2 border-blue-100 border-t-blue-600 rounded-full animate-spin"></div>
-              <p className="mt-4 text-xs font-bold text-slate-400 uppercase tracking-widest">Identifying Formula...</p>
+              <div className="relative">
+                <div className="w-16 h-16 border-4 border-blue-50 border-t-blue-600 rounded-full animate-spin"></div>
+                <div className="absolute inset-0 flex items-center justify-center text-blue-600">
+                  <Pill size={24} className="animate-pulse" />
+                </div>
+              </div>
+              <p className="mt-6 text-xs font-black text-slate-400 uppercase tracking-widest animate-pulse">Searching Pakistani Market...</p>
+              <div className="w-48 h-1 bg-slate-100 rounded-full mt-4 overflow-hidden">
+                <motion.div 
+                  initial={{ x: '-100%' }}
+                  animate={{ x: '100%' }}
+                  transition={{ duration: 1.5, repeat: Infinity, ease: 'linear' }}
+                  className="w-full h-full bg-blue-600"
+                />
+              </div>
             </motion.div>
           )}
 
@@ -181,34 +446,34 @@ export default function App() {
             >
               <div className="flex flex-col lg:flex-row gap-6 items-start">
                 {/* Left Column: Searched Product Info */}
-                <div className="w-full lg:w-1/3 lg:sticky lg:top-20">
-                  <div className="bg-slate-900 text-white rounded-3xl p-6 shadow-xl border border-white/5">
-                    <div className="flex items-center gap-3 mb-6">
-                      <div className="w-12 h-12 bg-blue-600/20 text-blue-400 rounded-2xl flex items-center justify-center border border-blue-500/30">
-                        <Search size={22} />
+                <div className="w-full lg:w-1/4 lg:sticky lg:top-20 shrink-0">
+                  <div className="bg-white rounded-xl p-3 shadow-md shadow-slate-200/30 border border-slate-100">
+                    <div className="flex items-center gap-2 mb-3 pb-3 border-b border-slate-50">
+                      <div className="w-7 h-7 bg-blue-50 text-blue-600 rounded-lg flex items-center justify-center shrink-0">
+                        <Search size={12} />
                       </div>
-                      <div>
-                        <span className="text-[10px] font-black text-blue-400 uppercase tracking-widest block mb-1">Searched Product</span>
-                        <h2 className="text-2xl font-black leading-tight">{result.originalName}</h2>
+                      <div className="min-w-0">
+                        <span className="text-[7px] font-black text-slate-400 uppercase tracking-widest block leading-none mb-0.5">Original</span>
+                        <h2 className="text-sm font-black text-slate-900 leading-tight truncate">{result.originalName}</h2>
                       </div>
                     </div>
 
-                    <div className="space-y-4">
-                      <div className="bg-white/5 rounded-2xl p-4 border border-white/10">
-                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">Pharmacological Formula</p>
-                        <p className="text-sm font-bold text-blue-400 leading-tight">{result.originalFormula}</p>
+                    <div className="space-y-2">
+                      <div className="bg-slate-50/50 rounded-lg p-2 border border-slate-100/50">
+                        <p className="text-[7px] font-bold text-slate-400 uppercase tracking-[0.1em] mb-0.5">Formula</p>
+                        <p className="text-[10px] font-bold text-blue-600 leading-snug">{result.originalFormula}</p>
                       </div>
 
-                      <div className="bg-white/5 rounded-2xl p-4 border border-white/10">
-                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">Market Price (PKR)</p>
-                        <p className="text-2xl font-black text-white">{result.originalPriceRange}</p>
+                      <div className="bg-slate-50/50 rounded-lg p-2 border border-slate-100/50">
+                        <p className="text-[7px] font-bold text-slate-400 uppercase tracking-[0.1em] mb-0.5">Price</p>
+                        <p className="text-base font-black text-slate-900 leading-none">{result.originalPriceRange}</p>
                       </div>
 
-                      <div className="bg-amber-500/10 rounded-2xl p-4 border border-amber-500/20 text-amber-500">
-                        <div className="flex gap-2 items-start">
-                          <AlertCircle size={16} className="shrink-0 mt-0.5" />
-                          <p className="text-[10px] font-black leading-snug">
-                            CONSULT DOCTOR BEFORE SWITCHING. DOSAGE VARY PER BRAND.
+                      <div className="bg-amber-50 rounded-lg p-2 border border-amber-100 text-amber-600">
+                        <div className="flex gap-1.5 items-center">
+                          <AlertCircle size={10} className="shrink-0" />
+                          <p className="text-[7px] font-black uppercase tracking-tighter">
+                            Consult doctor first
                           </p>
                         </div>
                       </div>
@@ -217,67 +482,85 @@ export default function App() {
                 </div>
 
                 {/* Right Column: High Quality Alternatives */}
-                <div className="w-full lg:w-2/3 space-y-4">
-                  <div className="flex items-center justify-between mb-4 px-2">
+                <div className="w-full lg:w-3/4 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-2 px-2 gap-3">
                     <h3 className="font-black text-slate-900 text-xs uppercase tracking-[0.2em] flex items-center gap-2">
                       <ShieldCheck size={16} className="text-emerald-500" />
-                      Reputable Alternatives
+                      Quality Verified Alternatives
                     </h3>
-                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Available in Pakistan</span>
+                    
+                    <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl">
+                      <div className="flex items-center gap-1.5 px-3">
+                        <ArrowUpDown size={12} className="text-slate-400" />
+                        <select 
+                          value={sortBy}
+                          onChange={(e) => setSortBy(e.target.value as any)}
+                          className="bg-transparent text-[10px] font-black uppercase tracking-widest outline-none text-slate-600 cursor-pointer"
+                        >
+                          <option value="reputation">Sort by Quality</option>
+                          <option value="price">Sort by Price</option>
+                          <option value="savings">Sort by Savings</option>
+                        </select>
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {result.alternatives.map((alt, i) => (
-                      <motion.div 
-                        key={i}
-                        initial={{ opacity: 0, x: 20 }}
-                        animate={{ opacity: 1, x: 0 }}
-                        transition={{ delay: i * 0.05 }}
-                        className="bg-white p-5 rounded-3xl border border-slate-200 hover:border-blue-400 hover:shadow-lg transition-all group relative overflow-hidden"
-                      >
-                        {/* Savings Tag with Tooltip */}
-                        <div className="absolute right-0 top-0 group/tooltip">
-                          <span className="text-[10px] font-black bg-emerald-500 text-white px-3 py-1.5 rounded-bl-2xl uppercase tracking-tighter shadow-sm cursor-help block">
-                            {alt.savingsPercentage}
-                          </span>
-                          <div className="absolute right-0 top-full mt-2 w-48 p-2 bg-slate-900 text-white text-[10px] font-bold rounded-xl opacity-0 invisible group-hover/tooltip:opacity-100 group-hover/tooltip:visible transition-all z-20 shadow-2xl pointer-events-none text-center">
-                            Calculated against {result.originalName} market price
-                            <div className="absolute -top-1 right-4 w-2 h-2 bg-slate-900 rotate-45"></div>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-col h-full justify-between">
-                          <div>
-                            <div className="flex justify-between items-start pr-16 mb-1">
-                              <h4 className="text-lg font-black text-slate-900 group-hover:text-blue-600 transition-colors leading-tight truncate">{alt.name}</h4>
-                            </div>
-                            <p className="text-[10px] font-bold text-blue-600/70 tracking-widest uppercase mb-3 truncate">{alt.formula}</p>
-                          </div>
-                          
-                          <div className="space-y-3">
-                            <div className="flex items-center justify-between bg-slate-50/80 px-3 py-2 rounded-xl border border-slate-100">
-                              <div className="text-[10px]">
-                                <p className="font-black text-slate-800 uppercase tracking-tighter leading-none mb-1">{alt.company}</p>
-                                <p className="text-slate-400 font-bold uppercase tracking-widest text-[8px]">{alt.packSize}</p>
-                              </div>
-                              <Scale size={14} className="text-slate-300" />
-                            </div>
-
-                            <div className="flex items-end justify-between pt-1">
-                              <div className="bg-emerald-50 px-2 py-1 rounded-lg border border-emerald-100">
-                                <p className="text-[9px] font-black text-emerald-700 uppercase tracking-tighter leading-none mb-0.5">Unit Price</p>
-                                <p className="text-[10px] font-bold text-emerald-600 leading-none">{alt.unitPrice.replace(' per tab', '')}</p>
-                              </div>
-                              <div className="text-right">
-                                <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest mb-0.5">Total Estimate</p>
-                                <p className="font-black text-slate-900 text-xl leading-none">{alt.totalPrice}</p>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      </motion.div>
-                    ))}
-                  </div>
+                  <motion.div 
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden"
+                  >
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left min-w-[500px]">
+                        <thead>
+                          <tr className="bg-slate-50/80 border-b border-slate-100">
+                            <th className="px-4 py-3 text-[9px] font-black text-slate-400 uppercase tracking-[0.15em]">Medicine & Type</th>
+                            <th className="px-4 py-3 text-[9px] font-black text-slate-400 uppercase tracking-[0.15em]">Company</th>
+                            <th className="px-4 py-3 text-[9px] font-black text-slate-400 uppercase tracking-[0.15em] text-right">Pricing & Saving</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-50">
+                          {sortedAlternatives.map((alt, i) => (
+                            <tr key={alt.name + i} className="hover:bg-blue-50/30 transition-all group">
+                              <td className="px-4 py-4">
+                                <div className="flex flex-col">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-black text-slate-900 text-sm group-hover:text-blue-600 transition-colors uppercase tracking-tight">{alt.name}</span>
+                                    {alt.reputationScore >= 90 && (
+                                      <span className="text-[6px] font-black bg-emerald-500 text-white px-1 py-0.5 rounded-full uppercase tracking-widest">Top Tier</span>
+                                    )}
+                                  </div>
+                                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-tighter mt-1 line-clamp-1">{alt.formula}</span>
+                                </div>
+                              </td>
+                              <td className="px-4 py-4">
+                                <div className="flex flex-col">
+                                  <div className="flex items-center gap-1 text-amber-500 mb-0.5">
+                                    <Star size={9} className="fill-amber-500" />
+                                    <span className="text-[8px] font-black">{alt.reputationScore}</span>
+                                  </div>
+                                  <span className="text-[9px] font-black text-slate-700 uppercase tracking-tight line-clamp-1">{alt.company}</span>
+                                  <span className="text-[8px] text-slate-400 font-bold uppercase tracking-widest mt-0.5">{alt.packSize}</span>
+                                </div>
+                              </td>
+                              <td className="px-4 py-4 text-right">
+                                <div className="flex items-center justify-end gap-3">
+                                  <div className="flex flex-col text-right">
+                                    <span className="font-black text-slate-900 text-base tabular-nums leading-none">{alt.totalPrice}</span>
+                                    <span className="text-[9px] text-emerald-600 font-bold mt-1 line-clamp-1">{alt.unitPrice}</span>
+                                  </div>
+                                  <div className="flex flex-col items-center justify-center p-1.5 rounded-xl bg-emerald-50 border border-emerald-100 min-w-[55px]">
+                                    <span className="text-[10px] font-black text-emerald-700 leading-none">{alt.savingsPercentage}</span>
+                                    <span className="text-[7px] font-black text-emerald-600 uppercase tracking-tighter mt-0.5">Save</span>
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </motion.div>
 
                   {/* Safety Disclaimer */}
                   <div className="bg-slate-900 text-white p-6 rounded-[2rem] shadow-xl mt-6 border border-white/5">
