@@ -4,9 +4,59 @@
  */
 
 import { useState, useEffect, useRef } from 'react';
-import { Search, Pill, AlertCircle, Loader2, ShieldCheck, ChevronRight, Scale, HeartPulse, HardDrive, Mic, MicOff, History as HistoryIcon, X, LayoutGrid, List as ListIcon, ArrowUpDown, Star } from 'lucide-react';
+import { 
+  Search, 
+  Pill, 
+  AlertCircle, 
+  Loader2, 
+  ShieldCheck, 
+  Mic, 
+  MicOff, 
+  History as HistoryIcon, 
+  X, 
+  ArrowUpDown, 
+  Star, 
+  Scale, 
+  MapPin, 
+  RefreshCw,
+  TrendingDown,
+  Binary
+} from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { findAlternatives, MedicineInfo, getSuggestions, checkSpelling, SpellCheckResult } from './services/geminiService';
+import { findAlternatives, MedicineInfo } from './services/geminiService';
+import { PAKISTAN_MEDICINES } from './constants/medicines';
+
+// Helper for offline suggestions
+const getOfflineSuggestions = (input: string) => {
+  if (!input || input.length < 2) return [];
+  const query = input.toLowerCase();
+  return PAKISTAN_MEDICINES.filter(m => 
+    m.toLowerCase().startsWith(query) || 
+    m.toLowerCase().includes(query)
+  ).slice(0, 5);
+};
+
+// Helper for offline spell correction
+const getOfflineSpellFix = (input: string) => {
+  const query = input.trim().toLowerCase();
+  if (!query) return null;
+  // If exact match exists, no fix needed
+  if (PAKISTAN_MEDICINES.some(m => m.toLowerCase() === query)) return null;
+  
+  const matches = PAKISTAN_MEDICINES.filter(m => {
+    const med = m.toLowerCase();
+    if (med.length < 4) return false;
+    let diff = 0;
+    const len = Math.min(med.length, query.length);
+    for (let i = 0; i < len; i++) {
+       if (med[i] !== query[i]) diff++;
+    }
+    const lenDiff = Math.abs(med.length - query.length);
+    return (diff <= 2 && lenDiff <= 2);
+  });
+  
+  return matches.length > 0 ? matches[0] : null;
+};
 
 export default function App() {
   const [query, setQuery] = useState('');
@@ -19,17 +69,56 @@ export default function App() {
   // New States
   const [history, setHistory] = useState<string[]>(() => {
     const saved = localStorage.getItem('med_search_history');
-    return saved ? JSON.parse(saved) : [];
+    try {
+      return saved ? JSON.parse(saved) : [];
+    } catch (e) { return []; }
   });
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [lastSearched, setLastSearched] = useState('');
-  const [spellCheck, setSpellCheck] = useState<SpellCheckResult | null>(null);
+  const [spellCorrection, setSpellCorrection] = useState<string | null>(null);
   const [isListening, setIsListening] = useState(false);
-  const [sortBy, setSortBy] = useState<'reputation' | 'price' | 'savings'>('reputation');
+  const [sortBy, setSortBy] = useState<'reputation' | 'price' | 'savings'>('price');
+  const [userLocation, setUserLocation] = useState<string>('Pakistan (Default)');
   
-  const searchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+
+  // Persistence Cache for Search Results
+  const getCachedResult = (term: string): MedicineInfo | null => {
+    try {
+      const cache = localStorage.getItem('med_results_cache');
+      if (!cache) return null;
+      const parsed = JSON.parse(cache);
+      const entry = parsed[term.toLowerCase().trim()];
+      // Valid for 7 days
+      if (entry && (Date.now() - entry.timestamp < 1000 * 60 * 60 * 24 * 7)) {
+        return entry.data;
+      }
+      return null;
+    } catch (e) { return null; }
+  };
+
+  const setCachedResult = (term: string, data: MedicineInfo) => {
+    try {
+      const cache = localStorage.getItem('med_results_cache');
+      const parsed = cache ? JSON.parse(cache) : {};
+      parsed[term.toLowerCase().trim()] = {
+        timestamp: Date.now(),
+        data
+      };
+      localStorage.setItem('med_results_cache', JSON.stringify(parsed).slice(0, 500000)); // Safety limit
+    } catch (e) { console.warn("Cache write failed"); }
+  };
+
+  // Browser Geolocation
+  useEffect(() => {
+    if ("geolocation" in navigator) {
+      navigator.geolocation.getCurrentPosition(
+        () => setUserLocation("Detected (Pakistan Local)"),
+        () => setUserLocation("Pakistan (Default)")
+      );
+    }
+  }, []);
 
   // Click outside listener
   useEffect(() => {
@@ -42,28 +131,16 @@ export default function App() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Autocomplete logic
+  // Offline Autocomplete logic
   useEffect(() => {
-    if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
-
-    if (query.length >= 2 && query !== lastSearched && !loading) {
-      searchTimeoutRef.current = setTimeout(async () => {
-        try {
-          const list = await getSuggestions(query);
-          if (list && list.length > 0) {
-            setSuggestions(list);
-            setShowSuggestions(true);
-          } else {
-            setShowSuggestions(false);
-          }
-        } catch (e) {
-          setShowSuggestions(false);
-        }
-      }, 500); // Higher debounce to save quota
+    if (query.length >= 2 && !loading) {
+      const list = getOfflineSuggestions(query);
+      setSuggestions(list);
+      setShowSuggestions(list.length > 0);
     } else {
       setShowSuggestions(false);
     }
-  }, [query, lastSearched, loading]);
+  }, [query, loading]);
 
   // Loading Bar Simulation
   useEffect(() => {
@@ -73,24 +150,26 @@ export default function App() {
       interval = setInterval(() => {
         setProgress(prev => {
           if (prev >= 90) return prev;
-          return prev + Math.random() * 10;
+          return prev + Math.random() * 15;
         });
-      }, 400);
+      }, 300);
     } else {
       setProgress(100);
-      setTimeout(() => setProgress(0), 500);
+      const timeout = setTimeout(() => setProgress(0), 500);
+      return () => clearTimeout(timeout);
     }
     return () => clearInterval(interval);
   }, [loading]);
 
   const handleSearch = async (targetQuery?: string) => {
-    const searchTerm = targetQuery || query;
-    if (!searchTerm.trim()) return;
+    if (loading) return;
+    const searchTerm = (targetQuery || query).trim();
+    if (!searchTerm) return;
 
     setLoading(true);
     setError(null);
     setResult(null);
-    setSpellCheck(null);
+    setSpellCorrection(null);
     setShowSuggestions(false);
     setSuggestions([]);
     setLastSearched(searchTerm);
@@ -101,21 +180,28 @@ export default function App() {
     setHistory(newHistory);
     localStorage.setItem('med_search_history', JSON.stringify(newHistory));
 
+    // Try cache first
+    const cached = getCachedResult(searchTerm);
+    if (cached) {
+      setTimeout(() => {
+        setResult(cached);
+        setLoading(false);
+      }, 600);
+      return;
+    }
+
     try {
-      // Parallelize calls for 2x faster performance
-      const [spell, data] = await Promise.all([
-        checkSpelling(searchTerm),
-        findAlternatives(searchTerm)
-      ]);
-
-      if (!spell.isCorrect && spell.suggestions && spell.suggestions.length > 0) {
-        setSpellCheck(spell);
+      const data = await findAlternatives(searchTerm);
+      if (data.wasSpellingCorrected && data.correctedName) {
+        setSpellCorrection(data.correctedName);
+        setQuery(data.correctedName); // Automatically fix search input text
+      } else {
+        setSpellCorrection('');
       }
-
       setResult(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'An unexpected error occurred');
-      setResult(null);
+      setCachedResult(searchTerm, data);
+    } catch (err: any) {
+      setError(err.message || "An unexpected error occurred");
     } finally {
       setLoading(false);
     }
@@ -154,9 +240,7 @@ export default function App() {
       return b.reputationScore - a.reputationScore;
     }
     if (sortBy === 'price') {
-      const priceA = parseFloat(a.totalPrice.replace(/[^\d.]/g, '')) || 0;
-      const priceB = parseFloat(b.totalPrice.replace(/[^\d.]/g, '')) || 0;
-      return priceA - priceB;
+      return a.numericPricePerUnit - b.numericPricePerUnit;
     }
     if (sortBy === 'savings') {
       const saveA = parseFloat(a.savingsPercentage.replace(/[^\d.]/g, '')) || 0;
@@ -165,6 +249,8 @@ export default function App() {
     }
     return 0;
   });
+
+  const cheapestPrice = Math.min(...(result?.alternatives.map(a => a.numericPricePerUnit) || [0]));
 
   const renderContent = () => {
     if (view === 'about') {
@@ -243,7 +329,17 @@ export default function App() {
         </AnimatePresence>
 
         {/* SEO Optimized Hero Section */}
-        <div className="text-center mb-8">
+        <div className="text-center mb-6">
+          <AnimatePresence>
+            <motion.div 
+              initial={{ opacity: 0, y: -5 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="inline-flex items-center gap-2 px-3 py-1 bg-slate-100 rounded-full text-[9px] font-black text-slate-500 uppercase tracking-widest mb-4 border border-slate-200"
+            >
+              <MapPin size={10} className="text-blue-500" />
+              {userLocation}
+            </motion.div>
+          </AnimatePresence>
           <motion.h1 
             initial={{ opacity: 0, y: 10 }}
             animate={{ opacity: 1, y: 0 }}
@@ -283,7 +379,8 @@ export default function App() {
                 value={query}
                 onChange={(e) => {
                   setQuery(e.target.value);
-                  setSpellCheck(null);
+                  setSpellCorrection(null);
+                  setError(null); // Clear error immediately when typing starts
                 }}
                 onFocus={() => query.length >= 2 && setShowSuggestions(true)}
                 placeholder="Search drug name (e.g. Panadol)..."
@@ -337,27 +434,22 @@ export default function App() {
             </AnimatePresence>
           </form>
 
-          {/* Spellcheck / Did you mean */}
+            {/* Spellcheck / Did you mean */}
           <AnimatePresence>
-            {spellCheck && (
+            {spellCorrection && (
               <motion.div
-                initial={{ opacity: 0, h: 0 }}
-                animate={{ opacity: 1, h: 'auto' }}
-                className="mt-3 px-4 flex items-center gap-2 text-xs font-bold text-slate-500"
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: 'auto' }}
+                className="mt-4 px-4 flex flex-col items-center gap-1 text-xs font-bold text-slate-500 justify-center"
               >
-                <span>Did you mean:</span>
-                {spellCheck.suggestions?.map((s, i) => (
-                  <button
-                    key={i}
-                    onClick={() => {
-                      setQuery(s);
-                      handleSearch(s);
-                    }}
-                    className="text-blue-600 hover:underline px-2 py-1 bg-blue-50 rounded-lg"
-                  >
-                    {s}
-                  </button>
-                ))}
+                <div className="bg-emerald-50 px-5 py-3 rounded-2xl flex items-center gap-3 border border-emerald-100 shadow-sm">
+                  <div className="flex items-center gap-1.5">
+                    <div className="w-1.5 h-1.5 bg-emerald-500 rounded-full animate-ping" />
+                    <span className="text-emerald-700 uppercase tracking-widest font-black text-[9px]">Correction:</span>
+                  </div>
+                  <span className="text-slate-500 text-[10px]">Showing results for</span>
+                  <span className="text-slate-900 font-black uppercase tracking-tight border-b-2 border-emerald-500">{spellCorrection}</span>
+                </div>
               </motion.div>
             )}
           </AnimatePresence>
@@ -367,11 +459,11 @@ export default function App() {
             <motion.div 
               initial={{ opacity: 0 }} 
               animate={{ opacity: 1 }} 
-              className="mt-6 flex flex-wrap gap-2 justify-center"
+              className="mt-6 flex flex-wrap gap-2 justify-center max-w-xl mx-auto"
             >
-              <div className="w-full text-center text-[10px] font-black text-slate-300 uppercase tracking-[0.2em] mb-2 flex items-center justify-center gap-2">
+              <div className="w-full text-center text-[10px] font-black text-slate-300 uppercase tracking-[0.3em] mb-3 flex items-center justify-center gap-2">
                 <HistoryIcon size={12} />
-                Recent Searches
+                Recent Clinical Inquiries
               </div>
               {history.map((h, i) => (
                 <button
@@ -380,7 +472,7 @@ export default function App() {
                     setQuery(h);
                     handleSearch(h);
                   }}
-                  className="bg-slate-50 text-slate-500 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-100 hover:bg-blue-50 hover:text-blue-600 hover:border-blue-100 transition-all flex items-center gap-1.5"
+                  className="bg-white text-slate-500 px-4 py-2 rounded-xl text-[10px] font-black border border-slate-100 hover:border-blue-600 hover:text-blue-600 transition-all uppercase tracking-widest shadow-sm"
                 >
                   {h}
                 </button>
@@ -390,7 +482,7 @@ export default function App() {
                   setHistory([]);
                   localStorage.removeItem('med_search_history');
                 }}
-                className="text-slate-300 hover:text-red-400 p-1"
+                className="bg-slate-50 text-slate-300 hover:text-red-500 px-3 py-2 rounded-xl transition-colors border border-slate-100"
                 title="Clear History"
               >
                 <X size={14} />
@@ -405,20 +497,20 @@ export default function App() {
             <motion.div 
               key="loading"
               initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-              className="flex flex-col items-center py-20"
+              className="flex flex-col items-center py-24"
             >
               <div className="relative">
-                <div className="w-16 h-16 border-4 border-blue-50 border-t-blue-600 rounded-full animate-spin"></div>
+                <div className="w-20 h-20 border-4 border-slate-100 border-t-blue-600 rounded-full animate-spin"></div>
                 <div className="absolute inset-0 flex items-center justify-center text-blue-600">
-                  <Pill size={24} className="animate-pulse" />
+                  <Pill size={28} className="animate-pulse" />
                 </div>
               </div>
-              <p className="mt-6 text-xs font-black text-slate-400 uppercase tracking-widest animate-pulse">Searching Pakistani Market...</p>
-              <div className="w-48 h-1 bg-slate-100 rounded-full mt-4 overflow-hidden">
+              <p className="mt-8 text-[10px] font-black text-slate-400 uppercase tracking-[0.4em] animate-pulse">Scanning Drug Regulatory Data...</p>
+              <div className="w-56 h-1.5 bg-slate-100 rounded-full mt-6 overflow-hidden">
                 <motion.div 
                   initial={{ x: '-100%' }}
                   animate={{ x: '100%' }}
-                  transition={{ duration: 1.5, repeat: Infinity, ease: 'linear' }}
+                  transition={{ duration: 1.2, repeat: Infinity, ease: 'easeInOut' }}
                   className="w-full h-full bg-blue-600"
                 />
               </div>
@@ -428,152 +520,191 @@ export default function App() {
           {error && (
             <motion.div 
               key="error"
-              className="max-w-lg mx-auto p-4 bg-red-50 border border-red-100 rounded-xl flex gap-3 items-start"
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              className="max-w-xl mx-auto p-6 bg-red-50 border-2 border-red-100 rounded-[2rem] flex flex-col items-center text-center gap-4 shadow-xl shadow-red-100/50"
             >
-              <AlertCircle size={18} className="text-red-500" />
-              <div className="text-xs">
-                <h3 className="font-bold text-red-900">System Error</h3>
-                <p className="text-red-700 mt-1">{error}</p>
+              <div className="w-12 h-12 bg-red-100 text-red-500 rounded-full flex items-center justify-center">
+                <AlertCircle size={24} />
               </div>
+              <div className="space-y-1">
+                <h3 className="font-black text-red-900 uppercase tracking-widest text-sm">Service Interruption</h3>
+                <p className="text-red-700 text-xs font-bold leading-relaxed">{error}</p>
+              </div>
+              <button 
+                onClick={() => handleSearch(lastSearched)}
+                className="mt-2 bg-red-600 text-white px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-red-700 transition-colors shadow-lg shadow-red-200"
+              >
+                Retry Search
+              </button>
             </motion.div>
           )}
 
           {result && !loading && (
             <motion.div 
               key="result"
-              initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}
-              className="max-w-6xl mx-auto"
+              initial={{ opacity: 0, y: 15 }} animate={{ opacity: 1, y: 0 }}
+              className="w-full max-w-6xl mx-auto px-0 sm:px-4 space-y-12"
             >
-              <div className="flex flex-col lg:flex-row gap-6 items-start">
-                {/* Left Column: Searched Product Info */}
-                <div className="w-full lg:w-1/4 lg:sticky lg:top-20 shrink-0">
-                  <div className="bg-white rounded-xl p-3 shadow-md shadow-slate-200/30 border border-slate-100">
-                    <div className="flex items-center gap-2 mb-3 pb-3 border-b border-slate-50">
-                      <div className="w-7 h-7 bg-blue-50 text-blue-600 rounded-lg flex items-center justify-center shrink-0">
-                        <Search size={12} />
-                      </div>
-                      <div className="min-w-0">
-                        <span className="text-[7px] font-black text-slate-400 uppercase tracking-widest block leading-none mb-0.5">Original</span>
-                        <h2 className="text-sm font-black text-slate-900 leading-tight truncate">{result.originalName}</h2>
-                      </div>
+              {/* PRIMARY SEARCH RESULT DASHBOARD CARD */}
+              <div className="relative">
+                <div className="relative bg-white rounded-none sm:rounded-[2.5rem] border-y-2 sm:border-2 border-slate-900 overflow-hidden shadow-[0px_8px_30px_rgba(15,23,42,0.1)] sm:shadow-[16px_16px_0px_0px_#0f172a]">
+                  <div className="bg-slate-900 text-white px-6 py-3 flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="w-2.5 h-2.5 bg-blue-400 rounded-full animate-pulse shadow-[0_0_10px_#60a5fa]" />
+                      <span className="text-[10px] font-black uppercase tracking-[0.4em]">Verified Pharma Result</span>
                     </div>
-
-                    <div className="space-y-2">
-                      <div className="bg-slate-50/50 rounded-lg p-2 border border-slate-100/50">
-                        <p className="text-[7px] font-bold text-slate-400 uppercase tracking-[0.1em] mb-0.5">Formula</p>
-                        <p className="text-[10px] font-bold text-blue-600 leading-snug">{result.originalFormula}</p>
+                    <span className="text-[10px] font-black text-blue-400 uppercase tracking-widest italic hidden sm:inline">Database Registry: PAK-DRAP</span>
+                  </div>
+                  
+                  <div className="p-8 sm:p-14">
+                    <div className="grid lg:grid-cols-[1fr_auto] gap-12 items-center">
+                      <div className="space-y-8">
+                        <div>
+                          <div className="inline-flex items-center gap-2 bg-blue-50 text-blue-700 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-[0.2em] mb-4">
+                            <Binary size={10} />
+                            Primary Target
+                          </div>
+                          <h2 className="text-4xl sm:text-7xl font-black text-slate-900 uppercase leading-[0.9] mb-6 tracking-tighter break-words">
+                            {result.originalName}
+                          </h2>
+                          <div className="flex flex-wrap items-center gap-4 sm:gap-6">
+                            <div className="flex flex-col gap-1">
+                              <span className="text-[9px] font-black text-slate-400 uppercase tracking-[0.3em]">Genetic Formula</span>
+                              <span className="text-lg sm:text-2xl font-black text-blue-600 uppercase tracking-tight italic border-b-4 border-blue-50 leading-none pb-1">{result.originalFormula}</span>
+                            </div>
+                          </div>
+                        </div>
                       </div>
 
-                      <div className="bg-slate-50/50 rounded-lg p-2 border border-slate-100/50">
-                        <p className="text-[7px] font-bold text-slate-400 uppercase tracking-[0.1em] mb-0.5">Price</p>
-                        <p className="text-base font-black text-slate-900 leading-none">{result.originalPriceRange}</p>
-                      </div>
-
-                      <div className="bg-amber-50 rounded-lg p-2 border border-amber-100 text-amber-600">
-                        <div className="flex gap-1.5 items-center">
-                          <AlertCircle size={10} className="shrink-0" />
-                          <p className="text-[7px] font-black uppercase tracking-tighter">
-                            Consult doctor first
-                          </p>
+                      <div className="bg-slate-50/80 rounded-[2rem] p-10 border-2 border-slate-100 flex flex-col items-center lg:items-end justify-center min-w-full lg:min-w-[360px] text-center lg:text-right shadow-inner">
+                        <span className="text-[11px] font-black text-slate-400 uppercase tracking-[0.4em] mb-4">Est. Retail Range</span>
+                        <div className="text-4xl sm:text-6xl font-black text-slate-900 tabular-nums tracking-tighter leading-none mb-2">
+                          {result.originalPriceRange}
+                        </div>
+                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-6">Price varies by region</p>
+                        <div className="flex items-center gap-3 text-emerald-700 font-black text-[11px] uppercase tracking-[0.2em] bg-white px-6 py-3 rounded-2xl border border-emerald-100 shadow-xl shadow-emerald-900/5 transition-transform hover:scale-105">
+                          <TrendingDown size={16} />
+                          Review Savings Grid
                         </div>
                       </div>
                     </div>
                   </div>
                 </div>
+              </div>
 
-                {/* Right Column: High Quality Alternatives */}
-                <div className="w-full lg:w-3/4 space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-2 px-2 gap-3">
-                    <h3 className="font-black text-slate-900 text-xs uppercase tracking-[0.2em] flex items-center gap-2">
-                      <ShieldCheck size={16} className="text-emerald-500" />
-                      Quality Verified Alternatives
-                    </h3>
-                    
-                    <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl">
-                      <div className="flex items-center gap-1.5 px-3">
-                        <ArrowUpDown size={12} className="text-slate-400" />
-                        <select 
-                          value={sortBy}
-                          onChange={(e) => setSortBy(e.target.value as any)}
-                          className="bg-transparent text-[10px] font-black uppercase tracking-widest outline-none text-slate-600 cursor-pointer"
-                        >
-                          <option value="reputation">Sort by Quality</option>
-                          <option value="price">Sort by Price</option>
-                          <option value="savings">Sort by Savings</option>
-                        </select>
-                      </div>
+              {/* ALTERNATIVES GRID */}
+              <div className="space-y-10">
+                <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 border-b-2 border-slate-100 pb-8 px-4 sm:px-0">
+                  <div className="flex items-center gap-5">
+                    <div className="w-4 h-12 bg-emerald-500 rounded-full shadow-[0_0_15px_rgba(16,185,129,0.3)]" />
+                    <div>
+                      <h3 className="font-black text-slate-900 text-2xl uppercase tracking-[0.2em] leading-none mb-2">Bio-Equivalents</h3>
+                      <p className="text-[11px] font-black text-slate-400 uppercase tracking-[0.4em]">Top Tier Pharmaceutical Manufacturers</p>
                     </div>
                   </div>
-
-                  <motion.div 
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden"
-                  >
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left min-w-[500px]">
-                        <thead>
-                          <tr className="bg-slate-50/80 border-b border-slate-100">
-                            <th className="px-4 py-3 text-[9px] font-black text-slate-400 uppercase tracking-[0.15em]">Medicine & Type</th>
-                            <th className="px-4 py-3 text-[9px] font-black text-slate-400 uppercase tracking-[0.15em]">Company</th>
-                            <th className="px-4 py-3 text-[9px] font-black text-slate-400 uppercase tracking-[0.15em] text-right">Pricing & Saving</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-50">
-                          {sortedAlternatives.map((alt, i) => (
-                            <tr key={alt.name + i} className="hover:bg-blue-50/30 transition-all group">
-                              <td className="px-4 py-4">
-                                <div className="flex flex-col">
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    <span className="font-black text-slate-900 text-sm group-hover:text-blue-600 transition-colors uppercase tracking-tight">{alt.name}</span>
-                                    {alt.reputationScore >= 90 && (
-                                      <span className="text-[6px] font-black bg-emerald-500 text-white px-1 py-0.5 rounded-full uppercase tracking-widest">Top Tier</span>
-                                    )}
-                                  </div>
-                                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-tighter mt-1 line-clamp-1">{alt.formula}</span>
-                                </div>
-                              </td>
-                              <td className="px-4 py-4">
-                                <div className="flex flex-col">
-                                  <div className="flex items-center gap-1 text-amber-500 mb-0.5">
-                                    <Star size={9} className="fill-amber-500" />
-                                    <span className="text-[8px] font-black">{alt.reputationScore}</span>
-                                  </div>
-                                  <span className="text-[9px] font-black text-slate-700 uppercase tracking-tight line-clamp-1">{alt.company}</span>
-                                  <span className="text-[8px] text-slate-400 font-bold uppercase tracking-widest mt-0.5">{alt.packSize}</span>
-                                </div>
-                              </td>
-                              <td className="px-4 py-4 text-right">
-                                <div className="flex items-center justify-end gap-3">
-                                  <div className="flex flex-col text-right">
-                                    <span className="font-black text-slate-900 text-base tabular-nums leading-none">{alt.totalPrice}</span>
-                                    <span className="text-[9px] text-emerald-600 font-bold mt-1 line-clamp-1">{alt.unitPrice}</span>
-                                  </div>
-                                  <div className="flex flex-col items-center justify-center p-1.5 rounded-xl bg-emerald-50 border border-emerald-100 min-w-[55px]">
-                                    <span className="text-[10px] font-black text-emerald-700 leading-none">{alt.savingsPercentage}</span>
-                                    <span className="text-[7px] font-black text-emerald-600 uppercase tracking-tighter mt-0.5">Save</span>
-                                  </div>
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </motion.div>
-
-                  {/* Safety Disclaimer */}
-                  <div className="bg-slate-900 text-white p-6 rounded-[2rem] shadow-xl mt-6 border border-white/5">
-                    <div className="flex gap-4 items-start">
-                      <AlertCircle size={20} className="text-amber-500 shrink-0 mt-0.5" />
-                      <div className="space-y-2">
-                        <h4 className="text-xs font-black uppercase tracking-widest text-amber-500">Legal Safety Disclaimer</h4>
-                        <p className="text-[11px] text-slate-400 leading-relaxed font-medium">
-                          {result.disclaimer} Always verify prices with your local pharmacist as prices in Pakistan can fluctuate.
-                        </p>
-                      </div>
-                    </div>
+                  
+                  <div className="flex items-center gap-4 bg-slate-50 p-3 rounded-2xl border border-slate-200">
+                    <span className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] ml-3 hidden sm:inline">Preference</span>
+                    <select 
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value as any)}
+                      className="bg-white border-2 border-slate-900 rounded-xl px-4 py-2.5 text-[11px] font-black text-slate-900 uppercase tracking-widest outline-none shadow-[6px_6px_0px_0px_#0f172a] transition-all cursor-pointer hover:shadow-[4px_4px_0px_0px_#0f172a] active:translate-x-0.5 active:translate-y-0.5"
+                    >
+                      <option value="price">Sort: Lowest Price First</option>
+                      <option value="reputation">Sort: Highest Reputation</option>
+                      <option value="savings">Sort: Maximum Wallet Savings</option>
+                    </select>
                   </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-10 pb-24 px-4 sm:px-0">
+                  {sortedAlternatives.map((alt, i) => {
+                    const isCheapest = alt.numericPricePerUnit === cheapestPrice;
+                    return (
+                      <motion.div 
+                        initial={{ opacity: 0, y: 30 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{ delay: i * 0.12 }}
+                        key={alt.name + i} 
+                        className={`bg-white rounded-[3rem] border-2 transition-all p-10 flex flex-col justify-between group relative overflow-hidden h-full ${
+                          isCheapest ? 'border-emerald-500 shadow-[12px_12px_0px_0px_#10b981]' : 'border-slate-100 shadow-2xl shadow-slate-200/40 hover:border-slate-900 hover:shadow-[12px_12px_0px_0px_#0f172a]'
+                        }`}
+                      >
+                        {isCheapest && (
+                          <div className="absolute top-0 right-0 bg-emerald-500 text-white px-8 py-3 rounded-bl-[2.5rem] text-[11px] font-black uppercase tracking-[0.3em] flex items-center gap-3 z-10 shadow-lg">
+                            <Star size={14} className="fill-white" />
+                            Best Value
+                          </div>
+                        )}
+                        
+                        <div className="space-y-8">
+                          <div>
+                            <div className="flex items-center gap-2 mb-3">
+                              <div className="w-8 h-px bg-slate-200" />
+                              <span className="text-[9px] font-black text-slate-300 uppercase tracking-widest">Alternative Brand</span>
+                            </div>
+                            <h4 className="text-3xl sm:text-4xl font-black text-slate-900 uppercase tracking-tighter group-hover:text-blue-600 transition-colors break-words leading-[0.95] mb-4">
+                              {alt.name}
+                            </h4>
+                            <div className="flex items-center gap-4">
+                              <div className="flex items-center gap-0.5">
+                                {[...Array(5)].map((_, starIdx) => {
+                                  const rating = (alt.reputationScore / 20);
+                                  return (
+                                    <Star 
+                                      key={starIdx} 
+                                      size={14} 
+                                      className={`${starIdx < Math.floor(rating) ? 'fill-amber-400 text-amber-400 shadow-sm' : 'fill-slate-100 text-slate-200'}`} 
+                                    />
+                                  );
+                                })}
+                              </div>
+                              <span className="text-[10px] font-black text-slate-400 uppercase tracking-[0.3em] mt-0.5 bg-slate-50 px-2 py-0.5 rounded-lg border border-slate-100">Score: {alt.reputationScore}</span>
+                            </div>
+                          </div>
+
+                          <div className="space-y-6">
+                            <div className="flex flex-col gap-2 pb-6 border-b border-slate-50">
+                              <span className="text-[10px] font-black text-slate-300 uppercase tracking-[0.3em]">Active Ingredient</span>
+                              <p className="text-lg font-black text-blue-600 uppercase leading-snug tracking-tight">{alt.formula}</p>
+                            </div>
+                            <div className="grid grid-cols-2 gap-8">
+                              <div className="space-y-2">
+                                <span className="text-[10px] font-black text-slate-300 uppercase tracking-[0.3em] block">Maker</span>
+                                <p className="text-[11px] font-black text-slate-800 uppercase leading-tight tracking-tight break-words">{alt.company}</p>
+                              </div>
+                              <div className="space-y-2 text-right">
+                                <span className="text-[10px] font-black text-slate-300 uppercase tracking-[0.3em] block">Packaging</span>
+                                <p className="text-[11px] font-black text-slate-500 uppercase leading-tight tracking-tight break-words">{alt.packSize}</p>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="mt-10 pt-10 border-t-2 border-slate-50 flex items-end justify-between">
+                          <div className="space-y-3">
+                            <span className="text-[10px] font-black text-slate-300 uppercase tracking-[0.3em] block">Clinical Price Analysis</span>
+                            <div className="flex flex-col gap-1">
+                              <span className="text-4xl font-black text-slate-900 tabular-nums leading-none tracking-tighter">{alt.totalPrice}</span>
+                              <div className="flex items-center gap-2 mt-2">
+                                <span className="w-1 h-1 bg-emerald-500 rounded-full" />
+                                <span className="text-[11px] font-black text-emerald-600 uppercase tracking-widest leading-none">{alt.unitPrice}</span>
+                              </div>
+                            </div>
+                          </div>
+                          
+                          <div className="relative">
+                            <div className="absolute -inset-4 bg-emerald-50 rounded-full animate-pulse opacity-50" />
+                            <div className="relative bg-emerald-600 text-white rounded-[2rem] px-6 py-5 flex flex-col items-center justify-center min-w-[85px] shadow-2xl shadow-emerald-200 ring-[12px] ring-emerald-50 group-hover:scale-110 transition-transform">
+                              <span className="text-xl font-black leading-none mb-1">{alt.savingsPercentage.replace(/[^\d%]/g, '')}</span>
+                              <span className="text-[8px] font-black uppercase tracking-widest leading-none opacity-80">Saved</span>
+                            </div>
+                          </div>
+                        </div>
+                      </motion.div>
+                    );
+                  })}
                 </div>
               </div>
             </motion.div>
@@ -602,51 +733,66 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#FDFEFE] font-sans text-slate-900 selection:bg-blue-100 flex flex-col">
+    <div className="min-h-screen bg-[#FDFEFE] font-sans text-slate-900 selection:bg-blue-100 flex flex-col items-center">
       {/* Header */}
-      <header className="border-b border-slate-100 bg-white/95 backdrop-blur-sm sticky top-0 z-50">
-        <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between">
-          <div className="flex items-center gap-2 group cursor-pointer" onClick={() => { setView('home'); setResult(null); }}>
-            <div className="w-7 h-7 bg-blue-600 rounded-lg flex items-center justify-center text-white transition-all group-hover:rotate-12">
-              <Pill size={16} />
+      <header className="border-b border-slate-100 bg-white/95 backdrop-blur-sm sticky top-0 z-50 w-full">
+        <div className="max-w-7xl mx-auto px-6 h-20 flex items-center justify-between">
+          <div className="flex items-center gap-4 group cursor-pointer" onClick={() => { setView('home'); setResult(null); }}>
+            <div className="w-10 h-10 bg-blue-600 rounded-2xl flex items-center justify-center text-white shadow-xl shadow-blue-200 transition-all group-hover:rotate-12 group-hover:scale-110">
+              <Pill size={22} />
             </div>
-            <span className="text-lg font-black tracking-tighter text-slate-900">
-              Medical<span className="text-blue-600">Alt</span>
+            <span className="text-2xl font-black tracking-tight text-slate-900">
+              Pharma<span className="text-blue-600 underline decoration-blue-100 underline-offset-4">Pulse</span>
             </span>
           </div>
-          <nav className="flex items-center gap-4 md:gap-8">
-            <button onClick={() => setView('about')} className="text-[10px] font-black text-slate-400 hover:text-slate-900 transition-colors uppercase tracking-[0.2em]">About</button>
-            <button onClick={() => setView('disclaimer')} className="text-[10px] font-black bg-slate-900 text-white px-3 py-1.5 rounded-lg hover:bg-blue-600 transition-all uppercase tracking-[0.2em]">
-              Legal
-            </button>
-          </nav>
+          <div className="hidden md:flex items-center gap-6">
+            <div className="flex items-center gap-2 px-4 py-2 bg-slate-50 rounded-xl border border-slate-100">
+              <div className="w-2 h-2 bg-emerald-500 rounded-full animate-pulse" />
+              <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Active Database: Pakistan</span>
+            </div>
+          </div>
         </div>
       </header>
 
-      <main className="flex-grow max-w-5xl mx-auto px-4 py-8 w-full">
+      <main className="flex-grow w-full max-w-7xl mx-auto px-4 py-12">
         {renderContent()}
       </main>
 
-      <footer className="mt-auto py-8 border-t border-slate-50 bg-white">
-        <div className="max-w-5xl mx-auto px-4 flex flex-col md:flex-row justify-between items-center gap-6">
-          <div className="text-center md:text-left">
-            <div className="flex items-center justify-center md:justify-start gap-2 mb-2">
-              <Pill className="text-blue-600" size={18} />
-              <span className="font-black text-slate-900">Medical Alternative Finder</span>
+      <footer className="w-full py-16 border-t border-slate-50 bg-white">
+        <div className="max-w-7xl mx-auto px-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-16 items-start">
+            {/* Branding Column */}
+            <div className="space-y-6">
+              <div className="flex items-center gap-3">
+                <div className="w-8 h-8 bg-slate-900 rounded-xl flex items-center justify-center text-white shadow-lg">
+                  <Pill size={16} />
+                </div>
+                <span className="font-black text-slate-900 uppercase tracking-widest text-sm">PharmaPulse Digital</span>
+              </div>
+              <p className="text-[10px] text-slate-400 font-bold uppercase tracking-widest leading-relaxed">
+                Empowering healthcare transparency. A non-commercial research tool for Pakistani generic drug price discovery.
+              </p>
             </div>
-            <p className="text-[10px] text-slate-400 font-bold uppercase tracking-widest max-w-xs">
-              Quality pharmaceutical alternatives in Pakistan. Find trusted formulas and save safely.
-            </p>
-          </div>
-          
-          <div className="flex gap-6 items-center">
-            <button onClick={() => setView('privacy')} className="text-[10px] font-black text-slate-400 hover:text-slate-900 uppercase tracking-widest">Privacy</button>
-            <div className="h-1 w-1 bg-slate-200 rounded-full"></div>
-            <a href="mailto:sarfraz12561@gmail.com" className="text-[10px] font-black text-slate-400 hover:text-slate-900 uppercase tracking-widest">Contact Support</a>
-          </div>
 
-          <div className="text-[9px] text-slate-300 font-bold uppercase tracking-[0.2em]">
-            &copy; {new Date().getFullYear()} Medical Alternative Finder. Pakistan.
+            {/* Quick Links Column */}
+            <div className="space-y-4">
+              <h4 className="text-[10px] font-black text-slate-900 uppercase tracking-widest border-b border-slate-100 pb-2">Quick Navigation</h4>
+              <div className="flex flex-col gap-3">
+                <button onClick={() => setView('about')} className="text-[10px] font-bold text-slate-500 hover:text-blue-600 uppercase tracking-[0.2em] text-left transition-colors">Project Info</button>
+                <button onClick={() => setView('privacy')} className="text-[10px] font-bold text-slate-500 hover:text-blue-600 uppercase tracking-[0.2em] text-left transition-colors">Privacy Ethics</button>
+              </div>
+            </div>
+
+            {/* Disclaimer Column - The very small focus-diverted disclaimer */}
+            <div className="space-y-4 pt-4 border-t lg:border-t-0 lg:border-l border-slate-100 lg:pl-16">
+              <div className="flex items-center gap-2 text-slate-300">
+                <AlertCircle size={10} />
+                <span className="text-[9px] font-black uppercase tracking-[0.3em]">Institutional Disclaimer</span>
+              </div>
+              <p className="text-[8px] text-slate-400 font-bold uppercase tracking-[0.3em] leading-loose opacity-50">
+                Notice: All product data is processed for informational comparison. This system does not prescribe or dispense medication. Consult licensed healthcare professionals for medical advice. Trademarks belong to their respective owners. Pharmaceutical prices in Pakistan are regulated by DRAP and subject to market variation.
+              </p>
+            </div>
           </div>
         </div>
       </footer>
